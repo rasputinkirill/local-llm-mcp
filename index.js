@@ -47,12 +47,15 @@ const TASK_TYPES = {
   local_llm_semantic_similarity: "embedding",
   local_llm_tokenize: "tokenization",
 };
-function beginDelegationStats(name, relatedDelegationId, project) {
+const TASK_TYPE_OVERRIDES = ["review", "defect_search", "cross_file_analysis", "coding", "refactor", "test", "log_analysis", "analysis", "generation"];
+
+function beginDelegationStats(name, meta, taskType) {
+  const project = meta?.project_dir;
   try {
     return MODEL_TOOLS.has(name) && delegationStats
       ? delegationStats.createTracker({ executor: "local_llm", tool: name,
-          relatedDelegationId, project: typeof project === "string" && path.isAbsolute(project) ? project : null,
-          taskType: TASK_TYPES[name] ?? null })
+          relatedDelegationId: meta?.related_delegation_id, project: typeof project === "string" && path.isAbsolute(project) ? project : null,
+          taskType: TASK_TYPE_OVERRIDES.includes(taskType) ? taskType : TASK_TYPES[name] ?? null })
       : null;
   } catch {
     return null;
@@ -470,17 +473,31 @@ class LocalLlmServer {
             required: ["query", "candidates"],
           },
         },
-      ],
+      ].map((tool) => {
+        if (!MODEL_TOOLS.has(tool.name)) return tool;
+        return {
+          ...tool,
+          inputSchema: {
+            ...tool.inputSchema,
+            properties: {
+              ...tool.inputSchema.properties,
+              task_type: { type: "string", enum: TASK_TYPE_OVERRIDES, description: "Optional known task type for delegation statistics." },
+            },
+          },
+        };
+      }),
     }));
 
     this.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params;
 
-      const relatedDelegationId = request.params._meta?.related_delegation_id;
-      const tracker = beginDelegationStats(name, relatedDelegationId, request.params._meta?.project_dir);
-      const state = { status: "success", inputTokens: null, outputTokens: null, model: null };
-      return this.delegationContext.run(state, async () => {
-
+      const meta = request.params._meta;
+      const tracker = beginDelegationStats(name, meta, args?.task_type ?? meta?.task_type);
+      const state = { status: "success", stage: "prepare", inputTokens: null, outputTokens: null, model: args?.model || null };
+      if (tracker && name !== "local_llm_semantic_similarity" && name !== "local_llm_tokenize") {
+        Object.assign(state, { inputTokenBudget: INPUT_TOKEN_BUDGET, maxTokens: MAX_TOKENS, reasoningEffort: REASONING_EFFORT });
+      }
+      const result = await this.delegationContext.run(state, async () => {
       try {
         switch (name) {
           case "local_llm_generate_code":
@@ -518,6 +535,7 @@ class LocalLlmServer {
         }
       } catch (error) {
         state.status = classifyDelegationError(error);
+        state.technicalOutcome ??= state.status === "timeout" ? "timeout" : "technical_error";
         return {
           content: [
             {
@@ -527,10 +545,20 @@ class LocalLlmServer {
           ],
         };
       } finally {
-        if (extra?.signal?.aborted) state.status = "cancelled";
-        if (tracker) await tracker.finish(state).catch(() => {});
+        if (extra?.signal?.aborted) {
+          state.status = "cancelled";
+          state.technicalOutcome = "cancelled";
+        }
       }
       });
+      if (!tracker) return result;
+      const recorded = await tracker.finish(state).catch(() => false);
+      if (!tracker.id) return result;
+      return {
+        ...result,
+        _meta: { ...result._meta, delegation_id: tracker.id, delegation_recorded: recorded },
+        structuredContent: { ...result.structuredContent, delegation_id: tracker.id, delegation_recorded: recorded },
+      };
     });
   }
 
@@ -580,19 +608,29 @@ class LocalLlmServer {
     if (preferredFamilies) {
       for (const family of preferredFamilies) {
         const match = models.find((model) => resolveFamily(model.id) === family);
-        if (match) return { id: match.id, family };
+        if (match) return { id: match.id, family, contextWindow: match.context_length };
       }
     }
 
     const [first] = models;
-    return { id: first.id, family: resolveFamily(first.id) };
+    return { id: first.id, family: resolveFamily(first.id), contextWindow: first.context_length };
   }
 
   async callLocalLlm(toolName, args) {
     const { model: explicitModel, ...promptArgs } = args;
-    const resolved = await this.resolveModel(explicitModel, toolName);
     const telemetry = this.delegationContext.getStore();
-    if (telemetry) telemetry.model = resolved.id;
+    if (telemetry) telemetry.stage = "model_resolution";
+    let resolved;
+    try {
+      resolved = await this.resolveModel(explicitModel, toolName);
+    } catch (error) {
+      if (telemetry) {
+        telemetry.errorCode = "MODEL_RESOLUTION_FAILED";
+        telemetry.technicalOutcome = classifyDelegationError(error) === "timeout" ? "timeout" : "model_unavailable";
+      }
+      throw error;
+    }
+    if (telemetry) Object.assign(telemetry, { model: resolved.id, stage: "input_budget", contextWindow: resolved.contextWindow });
     const messages = buildMessages(toolName, promptArgs, resolved.family);
     const promptText = messages
       .map((message) => {
@@ -608,7 +646,9 @@ class LocalLlmServer {
       promptText.length / CHARS_PER_TOKEN_ESTIMATE
     );
 
+    if (telemetry) telemetry.estimatedInputTokens = estimatedInputTokens;
     if (estimatedInputTokens > INPUT_TOKEN_BUDGET) {
+      if (telemetry) Object.assign(telemetry, { errorCode: "LOCAL_CONTEXT_TOO_LARGE", technicalOutcome: "mcp_input_budget" });
       throw new Error(
         [
           "LOCAL_CONTEXT_TOO_LARGE",
@@ -632,22 +672,50 @@ class LocalLlmServer {
       body.chat_template_kwargs = { enable_thinking: enableThinking };
     }
 
+    if (telemetry) telemetry.stage = "inference";
     try {
       const response = await axios.post(`${LOCAL_LLM_BASE_URL}/v1/chat/completions`, body, {
         timeout: 900000, // 15 minute timeout (overly long, to account for slow local models)
       });
 
-      this.recordTokenUsage(toolName, response.data.usage);
-      if (telemetry) {
-        telemetry.inputTokens = response.data.usage?.prompt_tokens ?? null;
-        telemetry.outputTokens = response.data.usage?.completion_tokens ?? null;
-      }
+      const { usage } = response.data;
+      if (telemetry) telemetry.stage = "response";
       const choice = response.data.choices[0];
-      if (choice.finish_reason === "length") {
-        return `${choice.message.content}\n\n[WARNING: response was truncated at the ${MAX_TOKENS}-token generation limit (LOCAL_LLM_MAX_TOKENS) before finishing. Consider a narrower request, or raise the limit.]`;
+      this.recordTokenUsage(toolName, usage);
+      const inputTruncated = response.data.input_truncated === true || choice.input_truncated === true;
+      const outputTruncated = choice.finish_reason === "length";
+      const reachedMaxTokens = outputTruncated && Number.isSafeInteger(usage?.completion_tokens) && usage.completion_tokens >= MAX_TOKENS;
+      if (telemetry) Object.assign(telemetry, {
+        inputTokens: usage?.prompt_tokens ?? null, outputTokens: usage?.completion_tokens ?? null,
+        tokenSource: usage && "api_usage",
+        reasoningTokens: usage?.completion_tokens_details?.reasoning_tokens,
+        finishReason: choice.finish_reason,
+        inputTruncated: inputTruncated ? true : response.data.input_truncated ?? choice.input_truncated,
+        outputTruncated: typeof choice.finish_reason === "string" ? outputTruncated : null,
+        truncationReason: outputTruncated ? (reachedMaxTokens && !inputTruncated ? "max_tokens" : "unknown") : null,
+        technicalOutcome: inputTruncated ? "backend_context" : outputTruncated ? "generation_truncated" : "success",
+      });
+      if (outputTruncated) {
+        const reason = reachedMaxTokens && !inputTruncated ? ` at the ${MAX_TOKENS}-token generation limit (LOCAL_LLM_MAX_TOKENS)` : " for an unknown reason";
+        return `${choice.message.content ?? ""}\n\n[WARNING: response was truncated${reason} (finish_reason=length).]`;
       }
       return choice.message.content;
     } catch (error) {
+      if (telemetry) {
+        const backendError = error.response?.data?.error;
+        const code = backendError?.code;
+        const message = typeof backendError === "string" ? backendError : backendError?.message ?? error.response?.data?.message;
+        const contextError = ["context_length_exceeded", "input_too_long", "context_window_exceeded"].includes(code) ||
+          /(?:exceed|larger|longer|overflow|truncat|over Limit)[^.!\n]{0,80}(?:context (?:window|length|size)|n_ctx)|(?:context (?:window|length|size)|n_ctx)[^.!\n]{0,80}(?:exceed|overflow)|(?:prompt|input) (?:is )?too long for (?:the )?context|(?:prompt|input) (?:was |has been )?truncated|tokens to keep from the initial prompt .*context length/i.test(message ?? "");
+        const modelUnavailable = error.code === "ECONNREFUSED" || ["model_not_found", "model_not_loaded"].includes(code) ||
+          /no models? loaded|model (?:is )?not (?:found|loaded)/i.test(message ?? "");
+        telemetry.technicalOutcome = contextError ? "backend_context" : modelUnavailable ? "model_unavailable" :
+          classifyDelegationError(error) === "timeout" ? "timeout" : "technical_error";
+        telemetry.errorCode = contextError ? "BACKEND_CONTEXT_LIMIT" : modelUnavailable ? "MODEL_UNAVAILABLE" :
+          error.response ? `HTTP_${error.response.status}` : error.code ?? "CHAT_REQUEST_FAILED";
+        if (contextError && /(?:prompt|input) (?:was |has been )?truncated/i.test(message ?? "")) telemetry.inputTruncated = true;
+        telemetry.contextWindow ??= backendError?.context_length ?? backendError?.n_ctx;
+      }
       if (error.code === "ECONNREFUSED") {
         throw new Error(this.connectionErrorMessage(), { cause: error });
       }
@@ -780,6 +848,8 @@ class LocalLlmServer {
       const content = await fs.readFile(filePath, "utf-8");
       return content;
     } catch (error) {
+      const telemetry = this.delegationContext.getStore();
+      if (telemetry) Object.assign(telemetry, { stage: "file_read", errorCode: error.code ?? "FILE_READ_FAILED", technicalOutcome: "file_access" });
       throw new Error(`Failed to read file ${filePath}: ${error.message}`, { cause: error });
     }
   }
