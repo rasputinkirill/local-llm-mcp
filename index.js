@@ -15,7 +15,7 @@ import { AsyncLocalStorage } from "async_hooks";
 import os from "os";
 import path from "path";
 import { execFile } from "child_process";
-import { promisify } from "util";
+import { promisify, stripVTControlCharacters } from "util";
 import { buildMessages, resolveFamily, TOOL_MODEL_PREFERENCES, TOOL_REASONING_OVERRIDES } from "./prompts.js";
 import packageJson from "./package.json" with { type: "json" };
 
@@ -30,7 +30,7 @@ const MODEL_TOOLS = new Set([
   "local_llm_generate_code", "local_llm_explain_code", "local_llm_review_code",
   "local_llm_refactor_code", "local_llm_fix_code", "local_llm_write_tests",
   "local_llm_general_task", "local_llm_review_file", "local_llm_explain_file",
-  "local_llm_analyze_files", "local_llm_generate_code_with_context", "local_llm_review_diff",
+  "local_llm_analyze_files", "local_llm_generate_code_with_context", "local_llm_review_diff", "local_llm_digest_file",
   "local_llm_semantic_similarity", "local_llm_tokenize",
 ]);
 const TASK_TYPES = {
@@ -42,6 +42,7 @@ const TASK_TYPES = {
   local_llm_explain_file: "analysis",
   local_llm_analyze_files: "analysis",
   local_llm_review_diff: "review",
+  local_llm_digest_file: "log_analysis",
   local_llm_refactor_code: "coding",
   local_llm_fix_code: "coding",
   local_llm_write_tests: "coding",
@@ -83,6 +84,8 @@ const INPUT_TOKEN_BUDGET =
   Number(process.env.LOCAL_LLM_INPUT_TOKEN_BUDGET) || 5500;
 const CHARS_PER_TOKEN_ESTIMATE = 3;
 const MODEL_CACHE_TTL_MS = 30_000;
+const DIGEST_CHAR_BUDGET = 100_000;
+const DIGEST_HEAD_SHARE = 0.2;
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER = 50 * 1024 * 1024;
 // What review_diff accepts as a ref (branch, tag, HEAD~2, origin/main, a SHA). It can never
@@ -132,6 +135,40 @@ function numberLines(content) {
     .split("\n")
     .map((line, i) => `${i + 1}\t${line}`)
     .join("\n");
+}
+
+function digestContent(raw) {
+  const content = stripVTControlCharacters(raw);
+  const lines = content.split("\n");
+  const numbered = (from, to) => lines.slice(from, to).map((line, i) => `${from + i + 1}\t${line}`);
+  if (content.length <= DIGEST_CHAR_BUDGET) {
+    const text = numbered(0, lines.length).join("\n");
+    if (text.length <= DIGEST_CHAR_BUDGET) {
+      return { text, totalLines: lines.length, omitted: null };
+    }
+  }
+
+  // Counts each line as sent: its line-number prefix, the line and its newline.
+  const take = (budget, indices) => {
+    let used = 0;
+    let count = 0;
+    for (const index of indices) {
+      used += String(index + 1).length + 1 + lines[index].length + 1;
+      if (used > budget) break;
+      count += 1;
+    }
+    return count;
+  };
+  const headCount = take(DIGEST_CHAR_BUDGET * DIGEST_HEAD_SHARE, lines.keys());
+  const tailIndices = Array.from({ length: lines.length - headCount }, (_, i) => lines.length - 1 - i);
+  const tailCount = take(DIGEST_CHAR_BUDGET * (1 - DIGEST_HEAD_SHARE), tailIndices);
+  const omitted = { from: headCount + 1, to: lines.length - tailCount };
+  const marker = `[... lines ${omitted.from}-${omitted.to} omitted (${omitted.to - omitted.from + 1} lines) ...]`;
+  return {
+    text: [...numbered(0, headCount), marker, ...numbered(lines.length - tailCount, lines.length)].join("\n"),
+    totalLines: lines.length,
+    omitted,
+  };
 }
 
 function annotateDiff(diff) {
@@ -407,6 +444,25 @@ class LocalLlmServer {
           },
         },
         {
+          name: "local_llm_digest_file",
+          description: "Digest a long log or command output file (test run, build, CI log, stack traces) with your local LLM server: it reports the outcome, each distinct error or failure with its line numbers and exact message, and the likely cause, instead of you reading thousands of lines. Redirect a command's output to a file first (e.g. `npm test > /tmp/test.log 2>&1`). Very long files are cut to their start and end, where failures and summaries usually are.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              file_path: {
+                type: "string",
+                description: "Absolute path to the log or output file",
+              },
+              question: {
+                type: "string",
+                description: "What to look for, if more specific than errors and failures (e.g. \"why did the integration tests time out?\")",
+              },
+              model: MODEL_ARG_SCHEMA,
+            },
+            required: ["file_path"],
+          },
+        },
+        {
           name: "local_llm_review_diff",
           description: "Review git changes with your local LLM server. The server runs `git diff` itself (read-only) and reviews the result, so the diff never enters your context. Use it for changes you didn't write or no longer have in view: a branch against main, a checked-out PR, or a long session's uncommitted work before committing. Findings cite file:line in the new version. Untracked files aren't included.",
           inputSchema: {
@@ -583,6 +639,8 @@ class LocalLlmServer {
             return await this.reviewFile(args);
           case "local_llm_explain_file":
             return await this.explainFile(args);
+          case "local_llm_digest_file":
+            return await this.digestFile(args);
           case "local_llm_review_diff":
             return await this.reviewDiff(args);
           case "local_llm_analyze_files":
@@ -1003,6 +1061,26 @@ class LocalLlmServer {
       model,
     });
     return { content: [{ type: "text", text: response }] };
+  }
+
+  async digestFile(args) {
+    const { file_path, question, model } = args;
+    if (typeof file_path !== "string" || !path.isAbsolute(file_path)) {
+      throw new Error("file_path must be an absolute path to a log file.");
+    }
+    const raw = await this.readFile(file_path);
+    const { text, totalLines, omitted } = digestContent(raw);
+    const response = await this.callLocalLlm("digest_file", {
+      content: text,
+      question,
+      fileName: path.basename(file_path),
+      filePath: file_path,
+      totalLines,
+      omitted,
+      model,
+    });
+    const notice = omitted ? `[Log lines ${omitted.from}-${omitted.to} omitted before analysis.]\n\n` : "";
+    return { content: [{ type: "text", text: notice + response }] };
   }
 
   async reviewDiff(args) {

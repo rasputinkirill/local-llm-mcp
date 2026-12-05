@@ -80,6 +80,7 @@ describe("FAMILY_OVERRIDES.qwen", () => {
     explain_file: { code: "1\tconst x = 1;", fileName: "a.js", filePath: "/tmp/a.js" },
     analyze_files: { task: "find dependencies", filesContent: "FILE: a.js\n1\tconst x = 1;" },
     general_task: { task: "summarize this" },
+    digest_file: { content: "1\tFAIL", fileName: "run.log", filePath: "/tmp/run.log", totalLines: 1 },
     review_diff: {
       diff: "     1 +const x = 1;",
       changedFiles: ["a.js"],
