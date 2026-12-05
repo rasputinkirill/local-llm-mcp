@@ -30,7 +30,7 @@ const MODEL_TOOLS = new Set([
   "local_llm_generate_code", "local_llm_explain_code", "local_llm_review_code",
   "local_llm_refactor_code", "local_llm_fix_code", "local_llm_write_tests",
   "local_llm_general_task", "local_llm_review_file", "local_llm_explain_file",
-  "local_llm_analyze_files", "local_llm_generate_code_with_context",
+  "local_llm_analyze_files", "local_llm_generate_code_with_context", "local_llm_review_diff",
   "local_llm_semantic_similarity", "local_llm_tokenize",
 ]);
 const TASK_TYPES = {
@@ -41,6 +41,7 @@ const TASK_TYPES = {
   local_llm_explain_code: "analysis",
   local_llm_explain_file: "analysis",
   local_llm_analyze_files: "analysis",
+  local_llm_review_diff: "review",
   local_llm_refactor_code: "coding",
   local_llm_fix_code: "coding",
   local_llm_write_tests: "coding",
@@ -82,6 +83,16 @@ const INPUT_TOKEN_BUDGET =
   Number(process.env.LOCAL_LLM_INPUT_TOKEN_BUDGET) || 5500;
 const CHARS_PER_TOKEN_ESTIMATE = 3;
 const MODEL_CACHE_TTL_MS = 30_000;
+const GIT_TIMEOUT_MS = 30_000;
+const GIT_MAX_BUFFER = 50 * 1024 * 1024;
+// What review_diff accepts as a ref (branch, tag, HEAD~2, origin/main, a SHA). It can never
+// start with "-", so it can't be read as an option: `git diff --output=<file>` writes files.
+const SAFE_GIT_REF = /^[A-Za-z0-9_./@{}~^][A-Za-z0-9_./@{}~^-]*$/;
+// Always passed to git for review_diff, so a repository's own config can't make it run
+// programs: fsmonitor hooks are switched off, external diff drivers and textconv filters are
+// skipped by the diff flags.
+const GIT_SAFE_CONFIG = ["-c", "core.fsmonitor=false"];
+const GIT_DIFF_FLAGS = ["--no-color", "--no-ext-diff", "--no-textconv"];
 const GLOB_METACHARACTERS = /[*?[{]/;
 const MAX_GLOB_MATCHES = 50;
 const CODEGRAPH_CONTEXT_CHAR_LIMIT = 4000;
@@ -120,6 +131,27 @@ function numberLines(content) {
   return content
     .split("\n")
     .map((line, i) => `${i + 1}\t${line}`)
+    .join("\n");
+}
+
+function annotateDiff(diff) {
+  let newLine = null;
+  return diff
+    .split("\n")
+    .map((line) => {
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if (hunk) {
+        newLine = Number(hunk[1]);
+        return line;
+      }
+      if (newLine === null || line.startsWith("diff --git ")) {
+        newLine = null;
+        return line;
+      }
+      if (line.startsWith("-")) return `${"".padStart(6)} ${line}`;
+      if (line.startsWith("+") || line.startsWith(" ")) return `${String(newLine++).padStart(6)} ${line}`;
+      return line; // "\ No newline at end of file" and the like
+    })
     .join("\n");
 }
 
@@ -375,6 +407,39 @@ class LocalLlmServer {
           },
         },
         {
+          name: "local_llm_review_diff",
+          description: "Review git changes with your local LLM server. The server runs `git diff` itself (read-only) and reviews the result, so the diff never enters your context. Use it for changes you didn't write or no longer have in view: a branch against main, a checked-out PR, or a long session's uncommitted work before committing. Findings cite file:line in the new version. Untracked files aren't included.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              repo_path: {
+                type: "string",
+                description: "Absolute path to the git repository (or any directory inside it)",
+              },
+              base: {
+                type: "string",
+                description: "Review what the current branch adds since it left this ref, like a pull request (git diff <base>...HEAD), e.g. \"main\" or \"origin/main\". Omit to review uncommitted changes (staged and unstaged) instead.",
+              },
+              staged: {
+                type: "boolean",
+                description: "Review only staged changes (git diff --cached). Can't be combined with base.",
+                default: false,
+              },
+              paths: {
+                type: "array",
+                items: { type: "string" },
+                description: "Limit the review to these files or directories (relative to the repository)",
+              },
+              focus: {
+                type: "string",
+                description: "What to focus on (e.g., \"security\", \"error handling\"); defaults to bugs, regressions and risky changes",
+              },
+              model: MODEL_ARG_SCHEMA,
+            },
+            required: ["repo_path"],
+          },
+        },
+        {
           name: "local_llm_analyze_files",
           description: "Analyze multiple files together using your local LLM server, reading them server-side instead of you reading each one. Useful for understanding relationships/dependencies between files, or for cross-file consistency checks (e.g. do these docs agree with each other, does this doc match the current code) -- prefer this over reading each file yourself first. Each file is sent to the model pre-numbered, so findings can cite real file:line locations -- verify a citation before acting on it if precision matters, the same way you'd verify any of its other output.",
           inputSchema: {
@@ -518,6 +583,8 @@ class LocalLlmServer {
             return await this.reviewFile(args);
           case "local_llm_explain_file":
             return await this.explainFile(args);
+          case "local_llm_review_diff":
+            return await this.reviewDiff(args);
           case "local_llm_analyze_files":
             return await this.analyzeFiles(args);
           case "local_llm_generate_code_with_context":
@@ -932,6 +999,62 @@ class LocalLlmServer {
       prompt,
       language,
       contextSection,
+      codeGraphContext,
+      model,
+    });
+    return { content: [{ type: "text", text: response }] };
+  }
+
+  async reviewDiff(args) {
+    const { repo_path, base, staged, paths = [], focus, model } = args;
+    if (!repo_path || !path.isAbsolute(repo_path)) {
+      throw new Error("repo_path must be an absolute path to a git repository.");
+    }
+    if (base !== undefined && staged) {
+      throw new Error("Use either base or staged, not both.");
+    }
+    if (base !== undefined && (typeof base !== "string" || !SAFE_GIT_REF.test(base))) {
+      throw new Error(`Not a valid git ref: ${JSON.stringify(base)}. Use a branch, tag or commit such as "main" or "origin/main".`);
+    }
+    if (!Array.isArray(paths) || paths.some((entry) => typeof entry !== "string")) {
+      throw new Error("paths must be an array of strings.");
+    }
+
+    const range = staged ? ["--cached"] : base !== undefined ? [`${base}...HEAD`] : ["HEAD"];
+    const description = staged
+      ? "staged changes"
+      : base !== undefined
+        ? `changes on the current branch since ${base}`
+        : "uncommitted changes (staged and unstaged)";
+    // Paths go after "--", where git treats everything as a path, never as an option.
+    const git = async (extra) => {
+      try {
+        const { stdout } = await execFileAsync(
+          "git",
+          [...GIT_SAFE_CONFIG, "diff", ...GIT_DIFF_FLAGS, ...extra, ...range, "--", ...paths],
+          { cwd: repo_path, timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER }
+        );
+        return stdout;
+      } catch (error) {
+        const telemetry = this.delegationContext.getStore();
+        if (telemetry) telemetry.errorCode = "GIT_DIFF_FAILED";
+        const reason = error.stderr?.trim() || error.message;
+        throw new Error(`git diff failed in ${repo_path}: ${reason}`, { cause: error });
+      }
+    };
+
+    const changedFiles = (await git(["--name-only"])).split("\n").filter(Boolean);
+    if (changedFiles.length === 0) {
+      return { content: [{ type: "text", text: `No changes to review: ${description} are empty.` }] };
+    }
+    const diff = await git([]);
+    const codeGraphContext = await getCodeGraphContext(changedFiles.map((file) => path.basename(file)).join(" "), repo_path);
+
+    const response = await this.callLocalLlm("review_diff", {
+      diff: annotateDiff(diff),
+      changedFiles,
+      description,
+      focus,
       codeGraphContext,
       model,
     });
