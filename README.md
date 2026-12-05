@@ -9,6 +9,10 @@ nothing here is Claude-specific; the setup instructions below use Claude Code as
 reference example since that's what's included (`claude-mcp-config.json`), but the same
 `node index.js` command works as the MCP server entry for any client.
 
+When the optional shared `~/.codex/agent-stats/journal.cjs` is installed, model-tool calls
+record metadata and backend-reported token usage in `agent-stats/delegations.jsonl`. See
+`agent-stats/README.md` in that directory for privacy, retention, and summary commands.
+
 `llama-server` is used as the worked example throughout this README since it's the only
 backend this project's test suite runs against — see "Using a Different Backend" below for
 pointing this server at vLLM, LM Studio, or anything else OpenAI-compatible instead.

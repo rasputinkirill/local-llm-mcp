@@ -470,10 +470,15 @@ describe("CodeGraph context enrichment (via reviewFile)", () => {
 
   test("includes codegraph output when .codegraph/ exists and the binary succeeds", async () => {
     await fs.mkdir(path.join(tmpDir, ".codegraph"));
-    const stubBinPath = path.join(tmpDir, "fake-codegraph.sh");
-    await fs.writeFile(stubBinPath, "#!/bin/sh\necho 'FAKE_CODEGRAPH_OUTPUT_MARKER'\n");
-    await fs.chmod(stubBinPath, 0o755);
-    process.env.CODEGRAPH_BIN = stubBinPath;
+    if (process.platform === "win32") {
+      await fs.writeFile(path.join(tmpDir, "explore"), "console.log('FAKE_CODEGRAPH_OUTPUT_MARKER');\n");
+      process.env.CODEGRAPH_BIN = process.execPath;
+    } else {
+      const stubBinPath = path.join(tmpDir, "fake-codegraph.sh");
+      await fs.writeFile(stubBinPath, "#!/bin/sh\necho 'FAKE_CODEGRAPH_OUTPUT_MARKER'\n");
+      await fs.chmod(stubBinPath, 0o755);
+      process.env.CODEGRAPH_BIN = stubBinPath;
+    }
 
     const filePath = path.join(tmpDir, "with-codegraph.js");
     await fs.writeFile(filePath, "const x = 1;");

@@ -1,7 +1,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "child_process";
-import { mkdtemp, symlink, rm } from "fs/promises";
+import { mkdtemp, realpath, symlink, rm } from "fs/promises";
 import { tmpdir } from "os";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -25,8 +25,14 @@ let symlinkPath;
 before(async () => {
   mock = await startMockLlamaServer();
   binDir = await mkdtemp(path.join(tmpdir(), "local-llm-mcp-bin-"));
-  symlinkPath = path.join(binDir, "local-llm-mcp");
-  await symlink(INDEX_PATH, symlinkPath);
+  if (process.platform === "win32") {
+    const junctionPath = path.join(binDir, "linked-package");
+    await symlink(path.dirname(INDEX_PATH), junctionPath, "junction");
+    symlinkPath = path.join(junctionPath, "index.js");
+  } else {
+    symlinkPath = path.join(binDir, "local-llm-mcp");
+    await symlink(INDEX_PATH, symlinkPath);
+  }
 });
 
 after(async () => {
@@ -35,6 +41,7 @@ after(async () => {
 });
 
 test("running index.js through a symlink (simulating npm's bin mechanism) still starts the server", async () => {
+  assert.equal(await realpath(symlinkPath), await realpath(INDEX_PATH));
   const proc = spawn("node", [symlinkPath], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, LOCAL_LLM_BASE_URL: mock.url },

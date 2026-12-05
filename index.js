@@ -9,11 +9,62 @@ import {
 import axios from "axios";
 import fs from "fs/promises";
 import { realpathSync } from "fs";
+import { pathToFileURL } from "url";
+import { createRequire } from "module";
+import { AsyncLocalStorage } from "async_hooks";
+import os from "os";
 import path from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { buildMessages, resolveFamily, TOOL_MODEL_PREFERENCES, TOOL_REASONING_OVERRIDES } from "./prompts.js";
 import packageJson from "./package.json" with { type: "json" };
+
+const require = createRequire(import.meta.url);
+let delegationStats;
+try {
+  delegationStats = require(path.join(process.env.CODEX_AGENT_STATS_DIR || path.join(os.homedir(), ".codex", "agent-stats"), "journal.cjs"));
+} catch {
+  delegationStats = null;
+}
+const MODEL_TOOLS = new Set([
+  "local_llm_generate_code", "local_llm_explain_code", "local_llm_review_code",
+  "local_llm_refactor_code", "local_llm_fix_code", "local_llm_write_tests",
+  "local_llm_general_task", "local_llm_review_file", "local_llm_explain_file",
+  "local_llm_analyze_files", "local_llm_generate_code_with_context",
+  "local_llm_semantic_similarity", "local_llm_tokenize",
+]);
+const TASK_TYPES = {
+  local_llm_generate_code: "generation",
+  local_llm_generate_code_with_context: "generation",
+  local_llm_review_code: "review",
+  local_llm_review_file: "review",
+  local_llm_explain_code: "analysis",
+  local_llm_explain_file: "analysis",
+  local_llm_analyze_files: "analysis",
+  local_llm_refactor_code: "coding",
+  local_llm_fix_code: "coding",
+  local_llm_write_tests: "coding",
+  local_llm_semantic_similarity: "embedding",
+  local_llm_tokenize: "tokenization",
+};
+function beginDelegationStats(name, relatedDelegationId, project) {
+  try {
+    return MODEL_TOOLS.has(name) && delegationStats
+      ? delegationStats.createTracker({ executor: "local_llm", tool: name,
+          relatedDelegationId, project: typeof project === "string" && path.isAbsolute(project) ? project : null,
+          taskType: TASK_TYPES[name] ?? null })
+      : null;
+  } catch {
+    return null;
+  }
+}
+function classifyDelegationError(error) {
+  try {
+    return delegationStats?.classifyStatus(error) || "error";
+  } catch {
+    return "error";
+  }
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -23,6 +74,10 @@ const LOCAL_LLM_BASE_URL = process.env.LOCAL_LLM_BASE_URL || "http://localhost:8
 // producing a visible answer -- this bounds worst-case latency without being tight enough
 // to routinely truncate legitimate output. Override via LOCAL_LLM_MAX_TOKENS if needed.
 const MAX_TOKENS = Number(process.env.LOCAL_LLM_MAX_TOKENS) || 16384;
+const REASONING_EFFORT = process.env.LOCAL_LLM_REASONING_EFFORT?.trim();
+const INPUT_TOKEN_BUDGET =
+  Number(process.env.LOCAL_LLM_INPUT_TOKEN_BUDGET) || 5500;
+const CHARS_PER_TOKEN_ESTIMATE = 3;
 const MODEL_CACHE_TTL_MS = 30_000;
 const GLOB_METACHARACTERS = /[*?[{]/;
 const MAX_GLOB_MATCHES = 50;
@@ -133,6 +188,7 @@ class LocalLlmServer {
     this.modelsCache = null;
     this.modelsCacheAt = 0;
     this.tokenStats = { calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, perTool: {} };
+    this.delegationContext = new AsyncLocalStorage();
 
     this.setupToolHandlers();
 
@@ -417,8 +473,13 @@ class LocalLlmServer {
       ],
     }));
 
-    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    this.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params;
+
+      const relatedDelegationId = request.params._meta?.related_delegation_id;
+      const tracker = beginDelegationStats(name, relatedDelegationId, request.params._meta?.project_dir);
+      const state = { status: "success", inputTokens: null, outputTokens: null, model: null };
+      return this.delegationContext.run(state, async () => {
 
       try {
         switch (name) {
@@ -456,6 +517,7 @@ class LocalLlmServer {
             throw new Error(`Unknown tool: ${name}`);
         }
       } catch (error) {
+        state.status = classifyDelegationError(error);
         return {
           content: [
             {
@@ -464,7 +526,11 @@ class LocalLlmServer {
             },
           ],
         };
+      } finally {
+        if (extra?.signal?.aborted) state.status = "cancelled";
+        if (tracker) await tracker.finish(state).catch(() => {});
       }
+      });
     });
   }
 
@@ -525,8 +591,34 @@ class LocalLlmServer {
   async callLocalLlm(toolName, args) {
     const { model: explicitModel, ...promptArgs } = args;
     const resolved = await this.resolveModel(explicitModel, toolName);
+    const telemetry = this.delegationContext.getStore();
+    if (telemetry) telemetry.model = resolved.id;
     const messages = buildMessages(toolName, promptArgs, resolved.family);
+    const promptText = messages
+      .map((message) => {
+        if (typeof message.content === "string") {
+          return message.content;
+        }
 
+        return JSON.stringify(message.content);
+      })
+      .join("\n");
+
+    const estimatedInputTokens = Math.ceil(
+      promptText.length / CHARS_PER_TOKEN_ESTIMATE
+    );
+
+    if (estimatedInputTokens > INPUT_TOKEN_BUDGET) {
+      throw new Error(
+        [
+          "LOCAL_CONTEXT_TOO_LARGE",
+          `Estimated input size: ~${estimatedInputTokens} tokens.`,
+          `Configured input budget: ${INPUT_TOKEN_BUDGET} tokens.`,
+          "Reduce the number or size of files and retry.",
+          "Prefer splitting the task into several smaller local_llm calls.",
+        ].join("\n")
+      );
+    }
     const body = {
       model: resolved.id,
       messages,
@@ -534,7 +626,9 @@ class LocalLlmServer {
       max_tokens: MAX_TOKENS,
     };
     const enableThinking = TOOL_REASONING_OVERRIDES[toolName];
-    if (enableThinking !== undefined) {
+    if (REASONING_EFFORT) {
+      body.reasoning_effort = REASONING_EFFORT;
+    } else if (enableThinking !== undefined) {
       body.chat_template_kwargs = { enable_thinking: enableThinking };
     }
 
@@ -544,6 +638,10 @@ class LocalLlmServer {
       });
 
       this.recordTokenUsage(toolName, response.data.usage);
+      if (telemetry) {
+        telemetry.inputTokens = response.data.usage?.prompt_tokens ?? null;
+        telemetry.outputTokens = response.data.usage?.completion_tokens ?? null;
+      }
       const choice = response.data.choices[0];
       if (choice.finish_reason === "length") {
         return `${choice.message.content}\n\n[WARNING: response was truncated at the ${MAX_TOKENS}-token generation limit (LOCAL_LLM_MAX_TOKENS) before finishing. Consider a narrower request, or raise the limit.]`;
@@ -608,6 +706,8 @@ class LocalLlmServer {
   async semanticSimilarity(args) {
     const { query, candidates, model: explicitModel } = args;
     const resolved = await this.resolveModel(explicitModel, "semantic_similarity");
+    const telemetry = this.delegationContext.getStore();
+    if (telemetry) telemetry.model = resolved.id;
 
     try {
       const response = await axios.post(
@@ -615,6 +715,11 @@ class LocalLlmServer {
         { model: resolved.id, input: [query, ...candidates] },
         { timeout: 60000 }
       );
+
+      if (telemetry) {
+        telemetry.inputTokens = response.data.usage?.prompt_tokens ?? null;
+        telemetry.outputTokens = response.data.usage?.completion_tokens ?? null;
+      }
 
       const vectors = response.data?.data?.map((entry) => entry.embedding) ?? [];
       const [queryVector, ...candidateVectors] = vectors;
@@ -812,7 +917,10 @@ class LocalLlmServer {
 
 export { LocalLlmServer };
 
-if (process.argv[1] && import.meta.url === `file://${realpathSync(process.argv[1])}`) {
-  const server = new LocalLlmServer();
-  server.run();
+if (
+    process.argv[1] &&
+    import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
+) {
+    const server = new LocalLlmServer();
+    server.run();
 }
